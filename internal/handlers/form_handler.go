@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 )
 
@@ -30,30 +33,15 @@ type FormHandler struct {
 // real calls land in ~1-2s.
 var webBackendClient = &http.Client{Timeout: 30 * time.Second}
 
-// standaloneHandlerTables lists the handlers whose destination table has its
-// own generated primary key, so an answer payload can be dissected into an
-// INSERT without needing a parent row from outside the submission.
-var standaloneHandlerTables = map[string]string{
-	"farm_activity":            "agriculture.farm_activity",
-	"processing_record":        "processing.processing_record",
-	"farm_pest_disease_record": "agriculture.farm_pest_disease_record",
-	"harvest":                  "collection.harvest",
-	"batch":                    "processing.batch",
-
-	// The 5 previously-blocked child handlers — each needs a parent ID
-	// (farm_activity_id / harvest_id / batch_id) that isn't in the
-	// submission's own answer fields anywhere else. That's no longer a
-	// dissection problem: the chatbot now resolves the parent ID via a
-	// farm/station-scoped picker (chatbot's src/line/parent_picker.py)
-	// before asking any of the form's real questions, and it arrives here
-	// as a normal answer field, filtered through liveColumns like any
-	// other. See docs/plans/chatbot-child-handler-design.md.
-	"farm_activity_fertilizer": "agriculture.farm_activity_fertilizer",
-	"farm_activity_chemical":   "agriculture.farm_activity_chemical",
-	"harvest_grade_detail":     "collection.harvest_grade_detail",
-	"fermentation_batch":       "processing.fermentation_batch",
-	"drying_batch":             "processing.drying_batch",
-}
+// Which handler writes into which table used to be a hard-coded
+// standaloneHandlerTables map here, kept in sync by hand with web-backend and
+// the chatbot. US2-13 moved it to form.handler_registry (see
+// handler_registry.go); the 10 handlers that map held are seeded there with
+// exactly the same tables. The 5 child handlers (fertilizer, chemical,
+// harvest_grade_detail, fermentation_batch, drying_batch) still get their
+// parent id from the chatbot's picker, arriving as a normal answer field
+// filtered through liveColumns like any other -- see
+// docs/plans/chatbot-child-handler-design.md.
 
 // columnsCache holds table (schema.table) -> set of live column names.
 // In-process only; cleared on deploy/restart, which is fine since columns
@@ -105,11 +93,11 @@ func filterKnownColumns(answer map[string]interface{}, columns map[string]bool) 
 }
 
 // dissectAnswer inserts the parts of answer that match real destination
-// columns for handler into that handler's table, inside the caller's
-// transaction. Only valid for handlers in standaloneHandlerTables.
-func dissectAnswer(tx *gorm.DB, handler string, answer map[string]interface{}) error {
-	table, ok := standaloneHandlerTables[handler]
-	if !ok {
+// columns into table, inside the caller's transaction. table is the
+// "schema.table" the handler registry resolved (already pattern-checked and
+// confirmed to exist); an empty one is refused before touching the DB.
+func dissectAnswer(tx *gorm.DB, handler, table string, answer map[string]interface{}) error {
+	if table == "" {
 		return fmt.Errorf("handler %q not yet supported for dissection", handler)
 	}
 
@@ -206,15 +194,20 @@ func queryTasksForUser(
 			-- The multi-submit arm is written as its own complete ladder so
 			-- the single-submit arm below keeps its original precedence
 			-- exactly (COMPLETED wins over OVERDUE, as it always has).
+			-- docs-and-plan#254: close_at is Bangkok wall-clock (the create-form
+			-- page saves the researcher's datetime-local value as typed), so
+			-- "past close" is asked in Bangkok time. A bare NOW() would read
+			-- close_at as UTC (Neon's session zone) and flag OVERDUE ~7h late.
+			-- The chatbot's reminder job uses the same Bangkok clock.
 			CASE
 				WHEN COALESCE(tf.is_multiple_submit, FALSE) THEN
 					CASE
-						WHEN NOW() > t.close_at THEN 'OVERDUE'
+						WHEN (NOW() AT TIME ZONE 'Asia/Bangkok') > t.close_at THEN 'OVERDUE'
 						WHEN has_response.ok THEN 'IN_PROGRESS'
 						ELSE 'NOT_STARTED'
 					END
 				WHEN has_response.ok THEN 'COMPLETED'
-				WHEN NOW() > t.close_at THEN 'OVERDUE'
+				WHEN (NOW() AT TIME ZONE 'Asia/Bangkok') > t.close_at THEN 'OVERDUE'
 				ELSE 'NOT_STARTED'
 			END AS status
 		FROM form.task t
@@ -236,11 +229,24 @@ func queryTasksForUser(
 			NULLIF(?, '')::date IS NULL
 			OR DATE(t.open_at) = NULLIF(?, '')::date
 		)
+		-- US4-4 (docs-and-plan#236): a task that has form.assignment rows is
+		-- for those people only; a task with none is for everyone, exactly as
+		-- before assignments were ever written. That second half is on
+		-- purpose: every task that existed before recurring tasks keeps
+		-- showing, with no backfill. The chatbot's list_pending_tasks applies
+		-- the same rule -- keep the two in step.
+		AND (
+			NOT EXISTS (SELECT 1 FROM form.assignment a WHERE a.task_id = t.task_id)
+			OR EXISTS (
+				SELECT 1 FROM form.assignment a
+				WHERE a.task_id = t.task_id AND a.user_id = ?
+			)
+		)
 		ORDER BY t.open_at DESC, t.task_id
 		LIMIT ? OFFSET ?
 	`
 
-	err := db.Raw(query, userID, date, date, size, page*size).Scan(&tasks).Error
+	err := db.Raw(query, userID, date, date, userID, size, page*size).Scan(&tasks).Error
 	return tasks, err
 }
 
@@ -539,17 +545,90 @@ func (h *FormHandler) findLastCompletedAnswer(
 // and run answer past it before letting anything write. Can't fetch a
 // schema? That's a reject too, same as a bad field — we're not writing
 // blind just because Kotlin happened to be down.
+//
+// checkDependencies (US2-13) runs after the per-field checks and adds a
+// field error when a dependent answer doesn't belong to its parent answer
+// (a plot from another farm). nil skips it.
 func validateSubmission(
 	fetchSchema func(uuid.UUID, string) (validation.FormSchema, error),
 	formID uuid.UUID,
 	requestID string,
 	answer map[string]interface{},
+	checkDependencies func(map[string]interface{}) ([]validation.FieldError, error),
 ) ([]validation.FieldError, error) {
 	schema, err := fetchSchema(formID, requestID)
 	if err != nil {
 		return nil, err
 	}
-	return validation.ValidateAnswer(schema, answer), nil
+	fieldErrs := validation.ValidateAnswer(schema, answer)
+	if checkDependencies == nil {
+		return fieldErrs, nil
+	}
+	depErrs, err := checkDependencies(answer)
+	if err != nil {
+		return nil, err
+	}
+	return append(fieldErrs, depErrs...), nil
+}
+
+// insertViolationError turns the two database errors a bad answer can still
+// cause at INSERT time into a farmer-readable field error: a NOT NULL column
+// left empty (23502) and a value that points at a row that doesn't exist
+// (23503). Before US2-13 both surfaced as a 500 carrying the raw Postgres
+// message -- the same shape as a real outage, and unreadable to a farmer.
+// The save-time checks in web-backend now stop most of these at form-build
+// time; this covers forms built before them and anything they can't see.
+// Returns false for any other error, which stays a 500.
+func insertViolationError(err error, labels map[string]string) (validation.FieldError, bool) {
+	// The app's DB connection runs with gorm's TranslateError (see
+	// internal/database/postgres.go), which turns an FK violation into
+	// gorm.ErrForeignKeyViolated and drops the Postgres detail -- so which
+	// column it was is gone by the time it gets here. Still a farmer's
+	// mistake (a choice that's since been deleted), so still a 400, just
+	// without naming the field. NOT NULL (23502) isn't translated and keeps
+	// its column below.
+	if errors.Is(err, gorm.ErrForeignKeyViolated) {
+		return validation.FieldError{
+			FieldName: "answer",
+			Message:   "มีค่าที่เลือกบางข้อไม่มีอยู่ในระบบแล้ว กรุณาเลือกใหม่",
+		}, true
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return validation.FieldError{}, false
+	}
+	column := pgErr.ColumnName
+	var message string
+	switch pgErr.Code {
+	case "23502":
+		message = "จำเป็นต้องกรอก แต่ไม่ได้รับคำตอบ"
+	case "23503":
+		if m := foreignKeyColumn.FindStringSubmatch(pgErr.Detail); m != nil {
+			column = m[1]
+		}
+		message = "ค่าที่เลือกไม่มีอยู่ในระบบแล้ว กรุณาเลือกใหม่"
+	default:
+		return validation.FieldError{}, false
+	}
+	if label := labels[column]; label != "" {
+		message = fmt.Sprintf("'%s' %s", label, message)
+	}
+	return validation.FieldError{FieldName: column, Message: message}, true
+}
+
+// Postgres' FK violation detail: `Key (farm_id)=(...) is not present in table "farm".`
+var foreignKeyColumn = regexp.MustCompile(`Key \(([a-z_][a-z0-9_]*)\)=`)
+
+// questionLabels maps field_name -> the question's label, for wording a
+// field error the way the farmer saw the question.
+func questionLabels(schema validation.FormSchema) map[string]string {
+	labels := map[string]string{}
+	for _, q := range activeQuestions(schema) {
+		if q.FieldName != "" && labels[q.FieldName] == "" {
+			labels[q.FieldName] = q.Label
+		}
+	}
+	return labels
 }
 
 // submitAnswerForUser is the shared dissection path both SubmitTask and
@@ -572,14 +651,24 @@ func (h *FormHandler) submitAnswerForUser(
 		return
 	}
 
-	if _, supported := standaloneHandlerTables[taskForm.Handler]; !supported {
+	registry, err := currentHandlerRegistry(h.DB)
+	if err != nil {
+		slog.Error("could not read the handler registry", "error", err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "ไม่สามารถอ่านรายการแบบฟอร์มที่รองรับได้ กรุณาลองใหม่อีกครั้ง"})
+		return
+	}
+	table, supported := registry.table(taskForm.Handler)
+	if !supported {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": fmt.Sprintf("handler %q ยังไม่รองรับการบันทึกข้อมูลอัตโนมัติ", taskForm.Handler)})
 		return
 	}
 
 	// Gate: nothing below this point runs until the answer passes. See
 	// validateSubmission above.
-	fieldErrs, err := validateSubmission(fetchFormSchema, taskForm.FormID, requestid.FromContext(c), answer)
+	fieldErrs, err := validateSubmission(
+		fetchFormSchema, taskForm.FormID, requestid.FromContext(c), answer,
+		dependencyChecker(h.DB, registry.dependencies),
+	)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "ไม่สามารถตรวจสอบข้อมูลฟอร์มได้: " + err.Error()})
 		return
@@ -612,13 +701,23 @@ func (h *FormHandler) submitAnswerForUser(
 			return err
 		}
 
-		if err := dissectAnswer(tx, taskForm.Handler, answer); err != nil {
+		if err := dissectAnswer(tx, taskForm.Handler, table, answer); err != nil {
 			return err
 		}
 		return nil
 	})
 
 	if err != nil {
+		// The schema is cached (formSchemaCache), so wording the error with
+		// the farmer's own question labels costs no extra round trip.
+		labels := map[string]string{}
+		if schema, schemaErr := fetchFormSchema(taskForm.FormID, requestid.FromContext(c)); schemaErr == nil {
+			labels = questionLabels(schema)
+		}
+		if fieldErr, ok := insertViolationError(err, labels); ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "ข้อมูลไม่ผ่านการตรวจสอบ", "details": []string{fieldErr.Error()}})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งงานได้: " + err.Error()})
 		return
 	}
@@ -762,8 +861,20 @@ func (h *FormHandler) UpdateTaskResponse(c *gin.Context) {
 		return
 	}
 
+	// Same dependency rule as a new submission (a plot must belong to the
+	// chosen farm) -- an edit is the same answer data, just rewritten.
+	registry, err := currentHandlerRegistry(h.DB)
+	if err != nil {
+		slog.Error("could not read the handler registry", "error", err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "ไม่สามารถอ่านรายการแบบฟอร์มที่รองรับได้ กรุณาลองใหม่อีกครั้ง"})
+		return
+	}
+
 	// Gate: nothing below this point runs until the answer passes.
-	fieldErrs, err := validateSubmission(fetchFormSchema, taskForm.FormID, requestid.FromContext(c), req.Answer)
+	fieldErrs, err := validateSubmission(
+		fetchFormSchema, taskForm.FormID, requestid.FromContext(c), req.Answer,
+		dependencyChecker(h.DB, registry.dependencies),
+	)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "ไม่สามารถตรวจสอบข้อมูลฟอร์มได้: " + err.Error()})
 		return
