@@ -1,5 +1,8 @@
 # Cocoa Mobile Backend (Go)
 
+> [!IMPORTANT]
+> **Retired.** The Go mobile backend has been replaced by **[backend-hub](https://github.com/Cocoa-CUSAR-dev/backend-hub)**. The mobile app now calls backend-hub (`/api/v1/...`); every endpoint here was ported to it, and nothing calls this service any more. See [docs-and-plan#257](https://github.com/Cocoa-CUSAR-dev/docs-and-plan/issues/257) (the migration) and [#267](https://github.com/Cocoa-CUSAR-dev/docs-and-plan/issues/267) (the shutdown). This repo is kept read-only for reference; make changes in backend-hub.
+
 Farmer-facing backend API for the **Cocoa Supply Chain Databank** (Is Thai Cacao). Serves the Flutter mobile app: authentication, farm/plot/hub/station registration, harvest & batch records, and dynamic form submission.
 
 > **Heads-up for anyone reading the old docs:** this service is **Gin + GORM**, not the "Clean Architecture / service-layer" design the previous README described. Business logic lives inside the handlers; there is no `services/` layer. The structure below reflects the actual code.
